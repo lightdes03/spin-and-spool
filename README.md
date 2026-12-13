@@ -4,7 +4,7 @@
 </p>
 
 <h1 align="center">Spin &amp; Spool</h1>
-<p align="center"><b>A retro live wallpaper for Android.</b><br>Your music on a spinning record and a turning tape. It plays along with whatever song you are listening to.</p>
+<p align="center"><b>A retro live wallpaper made especially for the HiBy R4.</b><br>Your music on a spinning record and a turning tape. It plays along with whatever song HiBy Music is playing.</p>
 
 <p align="center">
   <img src="docs/screenshots/lock_vinyl.png" width="23%" alt="Lock screen, vinyl">
@@ -12,6 +12,10 @@
   <img src="docs/screenshots/cassette_play.png" width="23%" alt="Home screen, cassette">
   <img src="docs/screenshots/cassette_paused.png" width="23%" alt="Paused">
 </p>
+
+## Made for the HiBy R4
+
+Spin &amp; Spool was designed, sized and tested on the HiBy R4 digital audio player with HiBy Music. The layout fits the R4 screen, and the dark grille leaves room for its lock-screen clock and music controls. It also runs on other Android 10+ devices, where tall screens get extra grille.
 
 ## Features
 
@@ -43,7 +47,7 @@
 
 The full illustrated guide is in [docs/Spin-and-Spool-User-Guide.pdf](docs/Spin-and-Spool-User-Guide.pdf).
 
-Requires Android 10 or newer and a music app that shows media controls in the notification shade (tested with HiBy Music on a HiBy R4).
+Made for the HiBy R4 with HiBy Music. Other Android 10+ devices and music players that show media controls in the notification shade also work.
 
 ## Build from source
 
