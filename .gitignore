@@ -1,0 +1,10 @@
+build/
+*.jks
+*.keystore
+cfull/
+tfull/
+hero_c/
+hero_t/
+t_test/
+*.class
+*.dex
