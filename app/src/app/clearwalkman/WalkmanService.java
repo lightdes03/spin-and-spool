@@ -21,6 +21,7 @@ import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
+import android.media.session.MediaSession;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Handler;
@@ -104,11 +105,33 @@ public class WalkmanService extends WallpaperService {
         private MediaController controller;
         private boolean listening;
 
-        private final MediaController.Callback cb = new MediaController.Callback() {
-            @Override public void onMetadataChanged(MediaMetadata m) { readMetadata(m); drawFrame(); }
-            @Override public void onPlaybackStateChanged(PlaybackState s) { readState(s); drawFrame(); scheduleFrame(); }
-            @Override public void onSessionDestroyed() { pickController(); }
-        };
+        /**
+         * Every active player is watched, not just the one on screen: when any of them starts playing
+         * (Poweramp, HiBy Music, ...) the wallpaper switches to it straight away. Android does not always
+         * report a change in the session list when playback starts, so watching one session is not enough.
+         */
+        private final java.util.Map<MediaSession.Token, MediaController.Callback> watched = new java.util.HashMap<>();
+        private final java.util.Map<MediaSession.Token, MediaController> watchedCtl = new java.util.HashMap<>();
+        private MediaSession.Token lastPlaying;
+
+        private MediaController.Callback callbackFor(final MediaController mc) {
+            return new MediaController.Callback() {
+                @Override public void onMetadataChanged(MediaMetadata m) {
+                    if (isCurrent(mc)) { readMetadata(m); drawFrame(); }
+                }
+                @Override public void onPlaybackStateChanged(PlaybackState s) {
+                    boolean nowPlaying = s != null && s.getState() == PlaybackState.STATE_PLAYING;
+                    if (nowPlaying) lastPlaying = mc.getSessionToken();
+                    if (isCurrent(mc)) { readState(s); drawFrame(); scheduleFrame(); }
+                    else if (nowPlaying) pickController();       // another player just started: follow it
+                }
+                @Override public void onSessionDestroyed() { pickController(); }
+            };
+        }
+
+        private boolean isCurrent(MediaController mc) {
+            return controller != null && controller.getSessionToken().equals(mc.getSessionToken());
+        }
         private final MediaSessionManager.OnActiveSessionsChangedListener sessionsChanged =
                 new MediaSessionManager.OnActiveSessionsChangedListener() {
                     @Override public void onActiveSessionsChanged(List<MediaController> list) { pickController(); }
@@ -131,13 +154,38 @@ public class WalkmanService extends WallpaperService {
             f.addAction(Intent.ACTION_SCREEN_ON);
             f.addAction(Intent.ACTION_USER_PRESENT);
             registerReceiver(screenEvents, f);
+            MediaListener.addConnectedListener(reconnect);
+            // after a restart the now-playing link may not be connected yet: ask Android to (re)bind it
+            try {
+                android.service.notification.NotificationListenerService.requestRebind(
+                        new ComponentName(WalkmanService.this, MediaListener.class));
+            } catch (Exception ignored) { }
             startListening();
         }
+
+        /** Runs when the now-playing link connects (or on a retry): start or refresh the session watch. */
+        private final Runnable reconnect = new Runnable() {
+            @Override public void run() {
+                handler.post(new Runnable() { @Override public void run() {
+                    if (!listening) startListening(); else pickController();
+                } });
+            }
+        };
+        private int retries;
+        private final Runnable retry = new Runnable() {
+            @Override public void run() {
+                if (!listening) startListening();
+                else if (controller == null) pickController();
+                if ((!listening || controller == null) && retries++ < 24) handler.postDelayed(this, 5000);
+            }
+        };
 
         @Override
         public void onDestroy() {
             handler.removeCallbacks(frame);
             stopListening();
+            MediaListener.removeConnectedListener(reconnect);
+            handler.removeCallbacks(retry);
             try { unregisterReceiver(screenEvents); } catch (Exception ignored) { }
             super.onDestroy();
         }
@@ -149,7 +197,8 @@ public class WalkmanService extends WallpaperService {
                 android.content.SharedPreferences sp = getSharedPreferences("cw", MODE_PRIVATE);
                 homeTurntable = "turntable".equals(sp.getString("home", "cassette"));
                 lockTurntable = "turntable".equals(sp.getString("lock", "turntable"));
-                if (!listening) startListening();
+                if (!listening) startListening(); else pickController();   // refresh: a player may have started meanwhile
+                if (!listening || controller == null) { retries = 0; handler.removeCallbacks(retry); handler.postDelayed(retry, 3000); }
                 if (km != null && km.isKeyguardLocked() != locked) { locked = km.isKeyguardLocked(); fadeUntil = 0; }
                 lastFrame = SystemClock.uptimeMillis();
                 drawFrame();
@@ -184,13 +233,26 @@ public class WalkmanService extends WallpaperService {
             } catch (SecurityException e) {
                 hasAccess = false;
                 listening = false;
+                retries = 0;
+                handler.removeCallbacks(retry);
+                handler.postDelayed(retry, 5000);        // link not ready yet (e.g. just after boot): try again
             }
         }
 
         private void stopListening() {
             if (listening) msm.removeOnActiveSessionsChangedListener(sessionsChanged);
-            if (controller != null) controller.unregisterCallback(cb);
+            unwatchAll();
+            controller = null;
             listening = false;
+        }
+
+        private void unwatchAll() {
+            for (java.util.Map.Entry<MediaSession.Token, MediaController.Callback> e : watched.entrySet()) {
+                MediaController mc = watchedCtl.get(e.getKey());
+                if (mc != null) try { mc.unregisterCallback(e.getValue()); } catch (Exception ignored) { }
+            }
+            watched.clear();
+            watchedCtl.clear();
         }
 
         private void pickController() {
@@ -201,18 +263,39 @@ public class WalkmanService extends WallpaperService {
                 hasAccess = false;
                 return;
             }
-            MediaController best = null;
-            for (MediaController c : list) {
-                PlaybackState s = c.getPlaybackState();
-                if (s != null && s.getState() == PlaybackState.STATE_PLAYING) { best = c; break; }
-                if (best == null) best = c;
+            // watch every session; drop the ones that went away
+            java.util.Set<MediaSession.Token> live = new java.util.HashSet<>();
+            for (MediaController mc : list) {
+                MediaSession.Token t = mc.getSessionToken();
+                live.add(t);
+                if (!watched.containsKey(t)) {
+                    MediaController.Callback cbk = callbackFor(mc);
+                    mc.registerCallback(cbk, handler);
+                    watched.put(t, cbk);
+                    watchedCtl.put(t, mc);
+                }
             }
-            if (controller != null && best != null && controller.getSessionToken().equals(best.getSessionToken())) return;
-            if (controller != null) controller.unregisterCallback(cb);
+            for (java.util.Iterator<MediaSession.Token> it = watched.keySet().iterator(); it.hasNext(); ) {
+                MediaSession.Token t = it.next();
+                if (!live.contains(t)) { watchedCtl.remove(t); it.remove(); }
+            }
+
+            // choose: a playing player, else the one that played last, else the one already shown, else the first
+            MediaController best = null, last = null, same = null;
+            for (MediaController mc : list) {
+                PlaybackState s = mc.getPlaybackState();
+                if (s != null && s.getState() == PlaybackState.STATE_PLAYING) { best = mc; break; }
+                if (lastPlaying != null && lastPlaying.equals(mc.getSessionToken())) last = mc;
+                if (controller != null && controller.getSessionToken().equals(mc.getSessionToken())) same = mc;
+            }
+            if (best == null) best = last != null ? last : same != null ? same : (list.isEmpty() ? null : list.get(0));
+            if (best != null && best.getPlaybackState() != null
+                    && best.getPlaybackState().getState() == PlaybackState.STATE_PLAYING) lastPlaying = best.getSessionToken();
+
+            boolean changed = controller == null || best == null || !controller.getSessionToken().equals(best.getSessionToken());
             controller = best;
             if (controller != null) {
-                controller.registerCallback(cb, handler);
-                readMetadata(controller.getMetadata());
+                if (changed) readMetadata(controller.getMetadata());
                 readState(controller.getPlaybackState());
             } else {
                 playing = false;
@@ -243,6 +326,12 @@ public class WalkmanService extends WallpaperService {
             Bitmap a = m.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
             if (a == null) a = m.getBitmap(MediaMetadata.METADATA_KEY_ART);
             if (a == null) a = m.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+            if (a == null) a = loadUri(m.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI));
+            if (a == null) a = loadUri(m.getString(MediaMetadata.METADATA_KEY_ART_URI));
+            if (a == null) a = loadUri(m.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI));
+            // same song, art not sent this time (some players send it in a second update): keep the cover
+            if (a == null && art != null && title.equals(artTitle)) a = art;
+            artTitle = title;
             if (a != art) {
                 art = a;
                 pal = art != null ? Colors.palette(art) : Colors.DEFAULT;
@@ -251,6 +340,30 @@ public class WalkmanService extends WallpaperService {
         }
 
         private String nz(String s) { return s == null ? "" : s; }
+
+        private String artTitle = "";
+
+        /** Reads a cover from a content:// or file:// link, scaled down to about 600 px. */
+        private Bitmap loadUri(String uri) {
+            if (uri == null || uri.isEmpty() || uri.startsWith("http")) return null;
+            try {
+                android.net.Uri u = android.net.Uri.parse(uri);
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                java.io.InputStream in = getContentResolver().openInputStream(u);
+                BitmapFactory.decodeStream(in, null, o);
+                in.close();
+                o.inSampleSize = 1;
+                while (Math.max(o.outWidth, o.outHeight) / (o.inSampleSize * 2) >= 600) o.inSampleSize *= 2;
+                o.inJustDecodeBounds = false;
+                in = getContentResolver().openInputStream(u);
+                Bitmap b = BitmapFactory.decodeStream(in, null, o);
+                in.close();
+                return b;
+            } catch (Exception e) {
+                return null;
+            }
+        }
 
         /** Song progress 0..1 (a third of the way when the length is unknown). */
         private float progress() {
