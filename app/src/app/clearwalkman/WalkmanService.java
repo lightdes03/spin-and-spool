@@ -155,6 +155,7 @@ public class WalkmanService extends WallpaperService {
             f.addAction(Intent.ACTION_USER_PRESENT);
             registerReceiver(screenEvents, f);
             MediaListener.addConnectedListener(reconnect);
+            MediaListener.addArtListener(artRefresh);
             // after a restart the now-playing link may not be connected yet: ask Android to (re)bind it
             try {
                 android.service.notification.NotificationListenerService.requestRebind(
@@ -168,6 +169,14 @@ public class WalkmanService extends WallpaperService {
             @Override public void run() {
                 handler.post(new Runnable() { @Override public void run() {
                     if (!listening) startListening(); else pickController();
+                } });
+            }
+        };
+        /** A music notification changed (the cover often arrives there a moment after the song info). */
+        private final Runnable artRefresh = new Runnable() {
+            @Override public void run() {
+                handler.post(new Runnable() { @Override public void run() {
+                    if (controller != null) { readMetadata(controller.getMetadata()); drawFrame(); }
                 } });
             }
         };
@@ -185,6 +194,7 @@ public class WalkmanService extends WallpaperService {
             handler.removeCallbacks(frame);
             stopListening();
             MediaListener.removeConnectedListener(reconnect);
+            MediaListener.removeArtListener(artRefresh);
             handler.removeCallbacks(retry);
             try { unregisterReceiver(screenEvents); } catch (Exception ignored) { }
             super.onDestroy();
@@ -329,9 +339,14 @@ public class WalkmanService extends WallpaperService {
             if (a == null) a = loadUri(m.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI));
             if (a == null) a = loadUri(m.getString(MediaMetadata.METADATA_KEY_ART_URI));
             if (a == null) a = loadUri(m.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI));
+            // Poweramp and some others leave the cover out of the song info but show it in their notification
+            if (a == null && controller != null) a = MediaListener.coverFor(controller.getSessionToken(), controller.getPackageName());
             // same song, art not sent this time (some players send it in a second update): keep the cover
             if (a == null && art != null && title.equals(artTitle)) a = art;
             artTitle = title;
+            // the notification hands over a fresh copy each time: keep the current one if it is the same picture
+            if (a != null && art != null && a != art && a.getWidth() == art.getWidth()
+                    && a.getHeight() == art.getHeight() && a.sameAs(art)) a = art;
             if (a != art) {
                 art = a;
                 pal = art != null ? Colors.palette(art) : Colors.DEFAULT;
